@@ -15,6 +15,8 @@
 # The machine running this script is excluded from the results.
 # Results are grouped by device, with SMB and FTP inside each device,
 # and every share is listed with its URL (ready to paste).
+# Each SMB/FTP section also shows how this machine reaches that device:
+# Wi-Fi, Ethernet, VPN, Mobile, Bridge, Virtual or Other (plus the interface).
 #
 # Results are shown in the best way this machine supports:
 #   1. A GTK window with search, Open, Copy and Rescan  (python3 + PyGObject)
@@ -103,6 +105,29 @@ is_local_ip(){
     [[ "$ip" == "$x" ]] && return 0
   done
   return 1
+}
+
+# ---------- connection type (Wi-Fi / Ethernet / ...) ----------
+# Which local interface does this machine use to reach the device?
+iface_for_ip(){
+  ip -4 route get "$1" 2>/dev/null \
+    | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+# Classify an interface name -> "Wi-Fi (wlan0)", "Ethernet (eth0)", ...
+conn_label(){
+  local dev="${1:-}" sys kind
+  [[ -n "$dev" ]] || { printf 'Unknown'; return; }
+  sys="/sys/class/net/$dev"
+  if   [[ -d "$sys/wireless" || -d "$sys/phy80211" ]]; then kind="Wi-Fi"
+  elif [[ -f "$sys/tun_flags" || "$dev" =~ ^(tun|tap|wg|ppp|tailscale|zt) ]]; then kind="VPN"
+  elif [[ "$dev" =~ ^(docker|veth|virbr|vboxnet|vmnet|lxc|lxd|podman) || "$dev" == br-* ]]; then kind="Virtual"
+  elif [[ -d "$sys/bridge" ]]; then kind="Bridge"
+  elif [[ "$dev" =~ ^(wwan|ww|rmnet) ]]; then kind="Mobile"
+  elif [[ "$(cat "$sys/type" 2>/dev/null)" == "1" ]]; then kind="Ethernet"
+  else kind="Other"
+  fi
+  printf '%s (%s)' "$kind" "$dev"
 }
 
 # ---------- discovered shares ----------
@@ -255,6 +280,7 @@ for ip in "${HOSTS[@]}"; do
   [[ ${#ftp_ports_here[@]} -eq 0 && $s139 -eq 0 && $s445 -eq 0 ]] && continue
 
   host_hdr "$ip"
+  echo "  via: $(conn_label "$(iface_for_ip "$ip")")"
   if [[ $s445 -eq 1 || $s139 -eq 1 ]]; then
     echo "  SMB (ports:$( [[ $s445 -eq 1 ]] && echo -n ' 445')$( [[ $s139 -eq 1 ]] && echo -n ' 139'))"
     smb_report "$ip"; found_smb=$((found_smb+1))
@@ -281,7 +307,7 @@ device_name(){
 }
 
 # ---------- collect result rows (grouped by device, SMB then FTP) ----------
-# One row per share:  ip <TAB> device <TAB> proto <TAB> label <TAB> comment <TAB> url
+# One row per share:  ip <TAB> device <TAB> conn <TAB> proto <TAB> label <TAB> comment <TAB> url
 
 # Names come from other machines: drop control characters (tabs, escape codes).
 clean(){ printf '%s' "${1//[[:cntrl:]]/}"; }
@@ -300,21 +326,22 @@ done
 declare -a ROWS=()
 add_row(){
   local row
-  printf -v row '%s\t%s\t%s\t%s\t%s\t%s' "$1" "$(clean "$2")" "$3" \
-                "$(clean "$4")" "$(clean "$5")" "$(clean "$6")"
+  printf -v row '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$1" "$(clean "$2")" "$(clean "$3")" "$4" \
+                "$(clean "$5")" "$(clean "$6")" "$(clean "$7")"
   ROWS+=("$row")
 }
 
 for ip in "${DEVICES[@]:-}"; do
   [[ -z "$ip" ]] && continue
   dname="$(device_name "$ip")"
+  conn="$(conn_label "$(iface_for_ip "$ip")")"
   for e in "${SMB_FOUND[@]:-}"; do
     [[ -n "$e" && "${e%%|*}" == "$ip" ]] || continue
     IFS='|' read -r _ name comment <<< "$e"
     if [[ -z "$name" ]]; then
-      add_row "$ip" "$dname" SMB "browse server" "" "smb://$ip/"
+      add_row "$ip" "$dname" "$conn" SMB "browse server" "" "smb://$ip/"
     else
-      add_row "$ip" "$dname" SMB "$name" "$comment" "smb://$ip/$(urlencode "$name")"
+      add_row "$ip" "$dname" "$conn" SMB "$name" "$comment" "smb://$ip/$(urlencode "$name")"
     fi
   done
   for e in "${FTP_FOUND[@]:-}"; do
@@ -322,9 +349,9 @@ for ip in "${DEVICES[@]:-}"; do
     IFS='|' read -r _ port name <<< "$e"
     if [[ -z "$name" ]]; then
       pc=""; [[ "$port" != "21" ]] && pc="port $port"
-      add_row "$ip" "$dname" FTP "root" "$pc" "$(ftp_url "$ip" "$port")"
+      add_row "$ip" "$dname" "$conn" FTP "root" "$pc" "$(ftp_url "$ip" "$port")"
     else
-      add_row "$ip" "$dname" FTP "$name" "" "$(ftp_url "$ip" "$port" "$(urlencode "$name")")"
+      add_row "$ip" "$dname" "$conn" FTP "$name" "" "$(ftp_url "$ip" "$port" "$(urlencode "$name")")"
     fi
   done
 done
@@ -335,7 +362,7 @@ TIP=""
 
 # ---------- view 3: terminal (always printed, so there is a text record) ----------
 show_terminal(){
-  local row ip dname proto label comment url last_ip="" last_proto="" bar
+  local row ip dname conn proto label comment url last_ip="" last_proto="" bar
   # Plain text when output is piped or redirected.
   bar="$(printf '%64s' '')"
   if [[ ! -t 1 ]]; then
@@ -355,6 +382,7 @@ show_terminal(){
       # Split on tabs by hand: "read" would merge empty fields.
       ip="${row%%$'\t'*}";      row="${row#*$'\t'}"
       dname="${row%%$'\t'*}";   row="${row#*$'\t'}"
+      conn="${row%%$'\t'*}";    row="${row#*$'\t'}"
       proto="${row%%$'\t'*}";   row="${row#*$'\t'}"
       label="${row%%$'\t'*}";   row="${row#*$'\t'}"
       comment="${row%%$'\t'*}"; url="${row#*$'\t'}"
@@ -364,7 +392,7 @@ show_terminal(){
         last_ip="$ip"; last_proto=""
       fi
       if [[ "$proto" != "$last_proto" ]]; then
-        printf '%s┃%s  %s[%s]%s\n' "$c_cyan" "$c_off" "$c_grn" "$proto" "$c_off"
+        printf '%s┃%s  %s[%s]%s  %svia %s%s\n' "$c_cyan" "$c_off" "$c_grn" "$proto" "$c_off" "$c_dim" "$conn" "$c_off"
         last_proto="$proto"
       fi
       [[ -n "$comment" ]] && label="$label ($comment)"
@@ -390,7 +418,7 @@ summary, tip = sys.argv[1], sys.argv[2]
 devices = {}
 for line in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n"):
     f = line.split("\t")
-    if len(f) == 6:
+    if len(f) == 7:
         devices.setdefault((f[0], f[1]), []).append(f[2:])
 
 CSS = b"""
@@ -404,6 +432,12 @@ CSS = b"""
 .badge { color: #ffffff; border-radius: 9px; padding: 1px 10px; font-weight: bold; }
 .smb { background-color: #1d4ed8; }
 .ftp { background-color: #b45309; }
+.conn { color: #ffffff; border-radius: 9px; padding: 1px 10px; }
+.wifi { background-color: #7c3aed; }
+.ethernet { background-color: #0f766e; }
+.vpn { background-color: #be123c; }
+.mobile { background-color: #0369a1; }
+.bridge, .virtual, .other, .unknown { background-color: #6b7280; }
 .share { font-weight: bold; }
 .footer { padding: 10px 16px; }
 """
@@ -497,12 +531,18 @@ class App(Gtk.Window):
         card.pack_start(head, False, False, 0)
 
         sections = {}
-        for proto, label, comment, url in shares:
+        for conn, proto, label, comment, url in shares:
             if proto not in sections:
                 section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                badges = Gtk.Box(spacing=6)
                 badge = style(Gtk.Label(label=proto), "badge", proto.lower())
-                badge.set_halign(Gtk.Align.START)
-                section.pack_start(badge, False, False, 4)
+                kind = conn.split(" ")[0].lower().replace("-", "")
+                via = style(Gtk.Label(label=conn), "conn", kind)
+                via.set_tooltip_text("How this computer reaches the device")
+                badges.pack_start(badge, False, False, 0)
+                badges.pack_start(via, False, False, 0)
+                badges.set_halign(Gtk.Align.START)
+                section.pack_start(badges, False, False, 4)
                 card.pack_start(section, False, False, 0)
                 sections[proto] = (section, [])
             section, rows = sections[proto]
@@ -523,7 +563,7 @@ class App(Gtk.Window):
             opener = button("Open", "Open in the file manager", self.open, url)
             row.pack_end(style(opener, "suggested-action"), False, False, 0)
             section.pack_start(row, False, False, 0)
-            haystack = " ".join((ip, name, proto, label, comment, url)).lower()
+            haystack = " ".join((ip, name, conn, proto, label, comment, url)).lower()
             rows.append((row, haystack))
 
         self.cards.append((card, list(sections.values())))
@@ -594,7 +634,7 @@ raise SystemExit(0 if Gdk.Display.get_default() else 1)' >/dev/null 2>&1 \
 
 # ---------- view 2: Zenity list ----------
 show_zenity(){
-  local row url ip dname proto label comment status
+  local row url ip dname conn proto label comment status
   local -a cells=()
   # Zenity rejects non-ASCII text (share names) outside a UTF-8 locale.
   [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || local -x LC_ALL=C.UTF-8
@@ -606,11 +646,12 @@ show_zenity(){
   for row in "${ROWS[@]}"; do
     ip="${row%%$'\t'*}";      row="${row#*$'\t'}"
     dname="${row%%$'\t'*}";   row="${row#*$'\t'}"
+    conn="${row%%$'\t'*}";    row="${row#*$'\t'}"
     proto="${row%%$'\t'*}";   row="${row#*$'\t'}"
     label="${row%%$'\t'*}";   row="${row#*$'\t'}"
     comment="${row%%$'\t'*}"; url="${row#*$'\t'}"
     [[ -n "$comment" ]] && label="$label ($comment)"
-    cells+=("${dname:+$dname }($ip)" "$proto" "$label" "$url")
+    cells+=("${dname:+$dname }($ip)" "$conn" "$proto" "$label" "$url")
   done
   # Rows go through stdin so a share name can never be read as an option.
   # The window comes back after each Open until Close is pressed.
@@ -618,8 +659,8 @@ show_zenity(){
     url="$(printf '%s\n' "${cells[@]}" | zenity --list \
         --title="Shares Found on Your Network" --width=860 --height=520 \
         --text="$SUMMARY"$'\n'"Select a share, then press Open." \
-        --column="Device" --column="Type" --column="Share" --column="Address" \
-        --print-column=4 --ok-label="Open" --cancel-label="Close" 2>/dev/null)"
+        --column="Device" --column="Connection" --column="Type" --column="Share" --column="Address" \
+        --print-column=5 --ok-label="Open" --cancel-label="Close" 2>/dev/null)"
     status=$?
     [[ $status -eq 1 ]] && break          # Close button
     [[ $status -eq 0 ]] || { warn "Zenity could not show the results list"; break; }
