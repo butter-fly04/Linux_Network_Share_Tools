@@ -5,6 +5,7 @@
 #   * Shares your HOME + each mounted drive, all under /srv/ftp (bind mounts)
 #   * Users are chrooted to /srv/ftp, so the whole "/" is NOT exposed
 #   * Authentication uses your EXISTING system login password (via PAM)
+#   * Adds to your current vsftpd.conf (default), or rewrites it if you choose
 #   * Handles SELinux (when enabled) and firewalld or ufw (when active)
 #   * FTP is NOT encrypted: use it only on a network you trust
 #
@@ -15,6 +16,7 @@
 # Usage:
 #   ./setup-ftp.sh            # window if possible, else terminal
 #   ./setup-ftp.sh --no-gui   # terminal only
+#   ./setup-ftp.sh --config-mode rewrite   # replace vsftpd.conf (default: add)
 #   ./setup-ftp.sh --help
 #
 set -uo pipefail
@@ -37,6 +39,7 @@ usage(){ awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$SCRIPT";
 GUI=1
 APPLY=0                       # --apply: non-interactive, used by the window
 STEPS=""; ARG_USER=""; ARG_IP=""; ARG_ZONE=""
+CONFIG_MODE=add
 declare -a DRIVES=()
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
@@ -47,22 +50,26 @@ while [[ $# -gt 0 ]]; do
     --user)   ARG_USER="${2:-}"; shift; shift;;
     --ip)     ARG_IP="${2:-}";   shift; shift;;
     --zone)   ARG_ZONE="${2:-}"; shift; shift;;
+    --config-mode) CONFIG_MODE="${2:-}"; shift; shift;;
     --drive)  [[ -n "${2:-}" ]] && DRIVES+=("$2"); shift; shift;;
     -h|--help) usage; exit 0;;
     *) die "Unknown option: $1 (try --help)";;
   esac
 done
+[[ $CONFIG_MODE == add || $CONFIG_MODE == rewrite ]] || die "--config-mode must be 'add' or 'rewrite'."
 
-# $1=step key, $2=question. Terminal: default YES. Apply mode: yes if selected.
+# $1=step key, $2=question, $3=terminal default (y or n; y if omitted).
+# Apply mode: yes if the step was selected in the window.
 ask() {
-  local key="$1" q="$2" a
+  local key="$1" q="$2" def="${3:-y}" a hint="[Y/n]"
+  [[ $def == n ]] && hint="[y/N]"
   if [[ $APPLY -eq 1 ]]; then
     [[ ",$STEPS," == *",$key,"* ]] && { printf '\n> %s\n' "${q%\?}"; return 0; }
     printf '\n- skipped: %s\n' "${q%\?}"; return 1
   fi
-  printf '\n%s?%s %s [Y/n] ' "$c_blue" "$c_off" "$q"
+  printf '\n%s?%s %s %s ' "$c_blue" "$c_off" "$q" "$hint"
   if ! read -r a; then echo; die "Input closed (EOF). Aborting."; fi
-  case "${a,,}" in n|no) return 1;; *) return 0;; esac
+  case "${a:-$def}" in [Nn]|[Nn][Oo]) return 1;; *) return 0;; esac
 }
 
 # ---------- distro family ----------
@@ -78,10 +85,12 @@ case "$FAMILY" in
   debian)
     CONF=/etc/vsftpd.conf
     USERLIST=/etc/vsftpd.user_list
+    ALLOWLIST=/etc/vsftpd.allowed_users
     FTPUSERS=/etc/ftpusers;;
   fedora)
     CONF=/etc/vsftpd/vsftpd.conf
     USERLIST=/etc/vsftpd/user_list
+    ALLOWLIST=/etc/vsftpd/allowed_users
     FTPUSERS=/etc/vsftpd/ftpusers;;
   *) die "Unsupported distro. This script supports Fedora and Ubuntu/Debian based systems.";;
 esac
@@ -311,22 +320,36 @@ class App(Gtk.Window):
         steps = card("Setup steps")
         if facts.get("have_vsftpd") != "1":
             self.step(steps, "install_pkg", "Install vsftpd", "The FTP server package")
-        self.step(steps, "config", "Write the server configuration",
+        self.step(steps, "config", "Set up the server configuration",
                   facts.get("conf", "") + " (the old file is backed up)")
+        modes = vbox(4)
+        modes.set_margin_start(28)
+        self.mode_add = Gtk.RadioButton.new_with_label(
+            None, "Add to my current settings (recommended)")
+        self.mode_rewrite = Gtk.RadioButton.new_with_label_from_widget(
+            self.mode_add, "Rewrite the whole file")
+        modes.pack_start(self.mode_add, False, False, 0)
+        modes.pack_start(text("Changes only what sharing and login access need.",
+                              dim=True, wrap=True), False, False, 0)
+        modes.pack_start(self.mode_rewrite, False, False, 0)
+        modes.pack_start(text("Replaces your settings with this script\u2019s own.",
+                              dim=True, wrap=True), False, False, 0)
+        steps.pack_start(modes, False, False, 0)
+        self.steps["config"].connect("toggled", lambda c: modes.set_sensitive(c.get_active()))
         self.step(steps, "user", "Allow the user to log in",
-                  "Adds to the allow list and removes from the deny list")
+                  "Updates the login lists for this user")
         self.step(steps, "mounts", "Create the shared folders",
                   "Bind mounts under /srv/ftp, saved in /etc/fstab")
         if facts.get("selinux") == "1":
-            self.step(steps, "selinux_label", "Set SELinux labels",
-                      "Relabels /srv/ftp as public_content_t. This can also relabel "
-                      "files inside the shared folders.")
+            self.step(steps, "selinux_access", "Let FTP read and write shared files",
+                      "Turns on ftpd_full_access (SELinux). Normal file permissions "
+                      "still apply. File labels are not changed.")
             self.step(steps, "selinux_fuse", "Allow NTFS and other FUSE drives",
                       "Turns on ftpd_use_fusefs if a selected drive needs it")
         firewall = facts.get("firewall")
         if firewall in ("firewalld", "ufw"):
             self.step(steps, "firewall", "Open the firewall (" + firewall + ")",
-                      "FTP port 21 and passive ports 40000-50000")
+                      "FTP port 21 and the passive port range")
         else:
             steps.pack_start(text("No active firewall found (firewalld or ufw).", dim=True),
                              False, False, 0)
@@ -395,6 +418,8 @@ class App(Gtk.Window):
         problem = None
         if not user:
             problem = "Choose an FTP user."
+        elif user == "root":
+            problem = "FTP login as root is not allowed. Choose a normal user."
         elif ip and not re.fullmatch(r"((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)", ip):
             problem = "The server IP must be an IPv4 address, or empty."
         elif not chosen:
@@ -407,11 +432,14 @@ class App(Gtk.Window):
                   "and %d more folder(s).\n\nFTP is not encrypted: passwords and files cross "
                   "the network in plain text. Use it only on a network you trust."
                   % (user, len(folders)))
+        mode = "rewrite" if self.mode_rewrite.get_active() else "add"
+        if mode == "rewrite" and "config" in chosen:
+            detail += "\n\nYour current vsftpd settings will be replaced (a backup is kept)."
         if self.message(Gtk.MessageType.QUESTION, Gtk.ButtonsType.OK_CANCEL,
                         "Apply the setup?", detail) != Gtk.ResponseType.OK:
             return
         command = ["bash", script, "--apply", "--steps", ",".join(chosen),
-                   "--user", user, "--ip", ip]
+                   "--user", user, "--ip", ip, "--config-mode", mode]
         if self.zone is not None:
             command += ["--zone", self.zone.get_text().strip()]
         for path in folders:
@@ -548,6 +576,140 @@ if [[ ${EUID} -ne 0 ]]; then
   fi
 fi
 
+# Both markers must be present or both absent, or an edit could drop lines.
+check_markers(){   # $1=file $2=begin $3=end
+  [[ "$(grep -cxF "$2" "$1" 2>/dev/null)" == "$(grep -cxF "$3" "$1" 2>/dev/null)" ]] || \
+    die "The setup markers in $1 are incomplete. Fix the file and run again."
+}
+
+# ---------- vsftpd.conf helpers ----------
+CONF_BEGIN="# BEGIN setup-ftp settings"
+CONF_END="# END setup-ftp settings"
+OLD_PREFIX="#setup-ftp-old# "   # marks a setting that our block overrides
+
+conf_has(){ grep -q "^$2=" "$1" 2>/dev/null; }
+conf_get(){   # $1=file $2=key ; the last setting wins
+  awk -v k="$2=" 'index($0,k)==1 {v=substr($0,length(k)+1)}
+                  END {sub(/[ \t\r]+$/,"",v); print v}' "$1" 2>/dev/null
+}
+is_yes(){ case "${1^^}" in YES|TRUE|1) return 0;; *) return 1;; esac; }
+
+# The config as it was before an earlier "add" run.
+conf_base(){
+  awk -v b="$CONF_BEGIN" -v e="$CONF_END" -v p="$OLD_PREFIX" '
+    $0==b {skip=1; next}
+    $0==e {skip=0; next}
+    skip  {next}
+    index($0,p)==1 {$0=substr($0,length(p)+1)}
+    {print}
+  ' "$1"
+}
+
+full_conf(){
+  cat <<EOF
+listen=YES
+listen_ipv6=NO
+anonymous_enable=NO
+local_enable=YES
+write_enable=YES
+local_umask=022
+chroot_local_user=YES
+allow_writeable_chroot=YES
+local_root=/srv/ftp
+pasv_enable=YES
+pasv_min_port=40000
+pasv_max_port=50000
+dirmessage_enable=YES
+use_localtime=YES
+xferlog_enable=YES
+connect_from_port_20=YES
+pam_service_name=vsftpd
+ssl_enable=NO
+userlist_enable=YES
+userlist_deny=NO
+userlist_file=$ALLOWLIST
+EOF
+  [[ -n "$LAN_IP" ]] && echo "pasv_address=$LAN_IP"
+  [[ $FAMILY == debian ]] && echo "secure_chroot_dir=/var/run/vsftpd/empty"
+  true
+}
+
+# $1=base config. Prints it with only the settings sharing needs added.
+merged_conf(){
+  local base="$1" kv k list stock keys="," min max
+  local -a set=(local_enable=YES write_enable=YES chroot_local_user=YES
+                allow_writeable_chroot=YES local_root=/srv/ftp)
+  [[ -n "$LAN_IP" ]] && set+=("pasv_address=$LAN_IP")
+  # With chroot_local_user=YES, this list would name users who are NOT locked in.
+  is_yes "$(conf_get "$base" chroot_list_enable)" && set+=(chroot_list_enable=NO)
+
+  # Keep an existing allow list. Otherwise limit logins to our own list. A stock
+  # list that names root was a deny list, so it is never kept as an allow list.
+  list="$(conf_get "$base" userlist_file)"
+  stock="${USERLIST}"
+  list="${list:-$stock}"
+  if is_yes "$(conf_get "$base" userlist_enable)" && conf_has "$base" userlist_deny \
+     && ! is_yes "$(conf_get "$base" userlist_deny)" \
+     && ! { [[ $list == "$stock" ]] && grep -qx root "$list" 2>/dev/null; }; then
+    echo "    keeping your allow list: $list" >&2
+  else
+    set+=(userlist_enable=YES userlist_deny=NO "userlist_file=$ALLOWLIST")
+    echo "    logins will be limited to the users in $ALLOWLIST" >&2
+  fi
+
+  # Added only when your config does not say anything about them.
+  for kv in anonymous_enable=NO local_umask=022 pasv_enable=YES pam_service_name=vsftpd; do
+    conf_has "$base" "${kv%%=*}" || set+=("$kv")
+  done
+  [[ $FAMILY == debian ]] && ! conf_has "$base" secure_chroot_dir && \
+    set+=(secure_chroot_dir=/var/run/vsftpd/empty)
+  min="$(conf_get "$base" pasv_min_port)"; max="$(conf_get "$base" pasv_max_port)"
+  if ! [[ $min =~ ^[1-9][0-9]*$ && $max =~ ^[1-9][0-9]*$ ]] || (( min > max )); then
+    set+=(pasv_min_port=40000 pasv_max_port=50000)
+  fi
+  is_yes "$(conf_get "$base" anonymous_enable)" && \
+    warn "Anonymous login is enabled in your config. It was left as is." >&2
+
+  for kv in "${set[@]}"; do k="${kv%%=*}"; keys+="$k,"; done
+  awk -v keys="$keys" -v p="$OLD_PREFIX" '
+    !/^#/ && index($0,"=") {
+      k = substr($0, 1, index($0,"=")-1)
+      if (index(keys, "," k ",")) $0 = p $0
+    }
+    {print}
+  ' "$base"
+  echo "$CONF_BEGIN"
+  printf '%s\n' "${set[@]}"
+  echo "$CONF_END"
+}
+
+write_config(){
+  local new base mode="$CONFIG_MODE"
+  mkdir -p "$(dirname "$CONF")"
+  if [[ $mode == add && ! -s "$CONF" ]]; then
+    warn "$CONF is missing or empty; writing a full config."
+    mode=rewrite
+  fi
+  new="$(mktemp)" || die "mktemp failed"
+  if [[ $mode == add ]]; then
+    check_markers "$CONF" "$CONF_BEGIN" "$CONF_END"
+    base="$(mktemp)" || die "mktemp failed"
+    conf_base "$CONF" > "$base" || die "could not read $CONF"
+    merged_conf "$base" > "$new" || die "could not build the new config"
+    rm -f "$base"
+  else
+    full_conf > "$new" || die "could not build the new config"
+  fi
+  if [[ -f "$CONF" ]]; then
+    cp -a "$CONF" "$CONF.bak.$(date +%F-%H%M%S)" || die "could not back up $CONF"
+    ok "backup saved"
+  fi
+  cat "$new" > "$CONF" || die "could not write $CONF"
+  rm -f "$new"
+  chmod 644 "$CONF"
+  if [[ $mode == add ]]; then ok "settings added to your config"; else ok "config rewritten"; fi
+}
+
 # fstab separates fields with spaces, so they are written as \040.
 fstab_escape(){
   local s="$1"
@@ -557,6 +719,7 @@ fstab_escape(){
 
 fstab_install_block() {   # $1=begin $2=end $3=blockfile
   local b="$1" e="$2" f="$3" new
+  check_markers /etc/fstab "$b" "$e"
   new="$(mktemp)" || die "mktemp failed"
   cp -a /etc/fstab "/etc/fstab.bak.$(date +%F-%H%M%S)" || die "could not back up /etc/fstab"
   awk -v b="$b" -v e="$e" '
@@ -583,6 +746,7 @@ else
   [[ -n "${_u:-}" ]] && FTP_USER="$_u"
 fi
 id -u -- "$FTP_USER" >/dev/null 2>&1 || die "User '$FTP_USER' does not exist."
+[[ "$(id -u -- "$FTP_USER")" -ne 0 ]] || die "FTP login as root is not allowed. Choose a normal user."
 USER_HOME="$(getent passwd "$FTP_USER" | cut -d: -f6)"
 
 detect_lan
@@ -616,8 +780,15 @@ if [[ $APPLY -eq 0 ]]; then
     ask drives "Share these drives over FTP?" || DRIVES=()
   fi
 fi
+safe_to_share(){
+  local real
+  [[ "$1" == /* && "$1" != *[[:cntrl:]]* ]] || return 1
+  real="$(realpath -m -- "$1")"
+  [[ $real != / && $real != /srv && $real != /srv/ftp && $real != /srv/ftp/* ]]
+}
+safe_to_share "$USER_HOME" || die "The home folder '$USER_HOME' cannot be shared safely."
 for d in "${DRIVES[@]:-}"; do
-  [[ -z "$d" || ( "$d" == /* && "$d" != *[[:cntrl:]]* ) ]] || die "Not a full folder path: $d"
+  [[ -z "$d" ]] || safe_to_share "$d" || die "This folder cannot be shared: $d"
 done
 
 # ---------- install packages ----------
@@ -630,66 +801,45 @@ if ! command -v vsftpd >/dev/null 2>&1; then
   fi
 fi
 
-if selinux_on && ! command -v semanage >/dev/null 2>&1; then
-  if ask selinux_label "Install policycoreutils-python-utils (provides 'semanage' for SELinux)?"; then
-    pkg_install policycoreutils-python-utils || warn "install failed; SELinux labeling may be skipped"
-  fi
-fi
-
-# ---------- 1. write vsftpd.conf ----------
+# ---------- 1. vsftpd.conf ----------
 info "vsftpd configuration"
 echo "Target: $CONF  (chroot_local_user=YES, local_root=/srv/ftp)"
-if ask config "Write the vsftpd.conf now?"; then
-  mkdir -p "$(dirname "$CONF")"
-  if [[ -f "$CONF" ]]; then
-    cp -a "$CONF" "$CONF.bak.$(date +%F-%H%M%S)" || die "could not back up $CONF"
-    ok "backup saved"
+if ask config "Set up vsftpd.conf now?"; then
+  if [[ $APPLY -eq 0 && -s "$CONF" ]]; then
+    def=A; [[ $CONFIG_MODE == rewrite ]] && def=R
+    printf 'Add to the current settings, or Rewrite the whole file? [a/r, Enter=%s] ' "$def"
+    read -r _m || true
+    case "${_m:-$def}" in [Rr]*) CONFIG_MODE=rewrite;; [Aa]*) CONFIG_MODE=add;;
+      *) die "Please answer 'a' or 'r'.";; esac
   fi
-  {
-    cat <<EOF
-listen=YES
-listen_ipv6=NO
-anonymous_enable=NO
-local_enable=YES
-write_enable=YES
-local_umask=022
-chroot_local_user=YES
-allow_writeable_chroot=YES
-local_root=/srv/ftp
-pasv_enable=YES
-pasv_min_port=40000
-pasv_max_port=50000
-dirmessage_enable=YES
-use_localtime=YES
-xferlog_enable=YES
-connect_from_port_20=YES
-pam_service_name=vsftpd
-ssl_enable=NO
-userlist_enable=YES
-userlist_deny=NO
-userlist_file=$USERLIST
-EOF
-    [[ -n "$LAN_IP" ]] && echo "pasv_address=$LAN_IP"
-    [[ $FAMILY == debian ]] && echo "secure_chroot_dir=/var/run/vsftpd/empty"
-    true
-  } > "$CONF" || die "could not write $CONF"
-  chmod 644 "$CONF"
-  ok "config written"
+  write_config
 fi
 
 # ---------- 2. allow the user ----------
+# Follows whatever login lists the config now uses.
 info "Allow FTP login for: $FTP_USER"
-if ask user "Add '$FTP_USER' to $USERLIST?"; then
-  mkdir -p "$(dirname "$USERLIST")"; touch "$USERLIST"
-  if ! grep -qxF "$FTP_USER" "$USERLIST"; then
-    echo "$FTP_USER" >> "$USERLIST" || fail "could not update $USERLIST"
+unlist(){   # $1=file $2=what it is
+  grep -qxF "$FTP_USER" "$1" 2>/dev/null || return 0
+  warn "$FTP_USER is listed in $1 ($2)."
+  if ask user "Remove '$FTP_USER' from $1?"; then
+    sed -i "\|^${FTP_USER//./\\.}$|d" "$1" && ok "removed from $1"
   fi
-  if grep -qxF "$FTP_USER" "$FTPUSERS" 2>/dev/null; then
-    warn "$FTP_USER is listed in $FTPUSERS (denied)."
-    if ask user "Remove '$FTP_USER' from $FTPUSERS?"; then
-      sed -i "\|^${FTP_USER//./\\.}$|d" "$FTPUSERS" && ok "removed from deny list"
+}
+if ask user "Allow '$FTP_USER' to log in?"; then
+  list="$(conf_get "$CONF" userlist_file)"; list="${list:-$USERLIST}"
+  if ! is_yes "$(conf_get "$CONF" userlist_enable)"; then
+    warn "No user list is active: every local user can log in."
+  elif conf_has "$CONF" userlist_deny && ! is_yes "$(conf_get "$CONF" userlist_deny)"; then
+    mkdir -p "$(dirname "$list")"; touch "$list"
+    if ! grep -qxF "$FTP_USER" "$list"; then
+      echo "$FTP_USER" >> "$list" || fail "could not update $list"
     fi
+    ok "added to $list"
+  else
+    unlist "$list" "deny list"
+    warn "The user list is a deny list: other local users can log in too."
   fi
+  unlist "$FTPUSERS" "denied"
   ok "user allowed"
 fi
 
@@ -705,6 +855,16 @@ for d in "${DRIVES[@]:-}"; do
 done
 
 if ask mounts "Create bind mounts for home + $i drive(s)?"; then
+  check_markers /etc/fstab "# BEGIN vsftpd-shares" "# END vsftpd-shares"
+  # Unmount what an earlier run set up, so a folder never ends up on top of another.
+  mapfile -t OLD_DIRS < <(awk '$0=="# BEGIN vsftpd-shares" {b=1; next}
+      $0=="# END vsftpd-shares" {b=0} b && $2 ~ /^\/srv\/ftp\// {print $2}' /etc/fstab)
+  for m in "${OLD_DIRS[@]:-}" "${FDIRS[@]}"; do
+    [[ -n "$m" ]] || continue
+    while mountpoint -q "$m"; do
+      umount "$m" || die "$m is in use. Close FTP connections, then run again. /etc/fstab was not changed."
+    done
+  done
   block="$(mktemp)" || die "mktemp failed"
   echo "# BEGIN vsftpd-shares" > "$block"
   for idx in "${!FTARGETS[@]}"; do
@@ -717,6 +877,10 @@ if ask mounts "Create bind mounts for home + $i drive(s)?"; then
   echo "# END vsftpd-shares" >> "$block"
   fstab_install_block "# BEGIN vsftpd-shares" "# END vsftpd-shares" "$block"
   rm -f "$block"
+  # Remove folders no longer used. rmdir only removes empty ones.
+  for m in "${OLD_DIRS[@]:-}"; do
+    [[ -n "$m" && " ${FDIRS[*]} " != *" $m "* ]] && rmdir "$m" 2>/dev/null
+  done
   command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null
   if mount -a; then ok "bind mounts installed"
   else fail "mount -a reported errors (check 'mount | grep /srv/ftp')"; fi
@@ -726,14 +890,15 @@ fi
 # ---------- 4. SELinux ----------
 info "SELinux"
 if selinux_on; then
-  if ask selinux_label "Label /srv/ftp as public_content_t and relabel it?"; then
-    if command -v semanage >/dev/null 2>&1; then
-      semanage fcontext -a -t public_content_t "/srv/ftp(/.*)?" 2>/dev/null || \
-      semanage fcontext -m -t public_content_t "/srv/ftp(/.*)?" 2>/dev/null || \
-        fail "semanage failed"
-    fi
-    restorecon -Rv /srv/ftp 2>&1 | tail -3 || true
-    ok "labeled public_content_t"
+  # Booleans only: relabelling /srv/ftp would relabel the files mounted inside it.
+  if ask selinux_access "Let FTP read and write the shared files (ftpd_full_access)?"; then
+    if setsebool -P ftpd_full_access on; then ok "ftpd_full_access=on"; else fail "setsebool failed"; fi
+  fi
+  if command -v semanage >/dev/null 2>&1 && semanage fcontext -l -C 2>/dev/null | grep -q '^/srv/ftp'; then
+    warn "An earlier version of this script added an SELinux rule for /srv/ftp and may"
+    warn "have relabelled your files. To undo it:"
+    echo "      sudo semanage fcontext -d '/srv/ftp(/.*)?'"
+    echo "      sudo restorecon -RFv '$USER_HOME'     # then the same for each shared drive"
   fi
   need_fuse=0
   for d in "${DRIVES[@]:-}"; do
@@ -752,6 +917,8 @@ fi
 
 # ---------- 5. firewall ----------
 info "Firewall"
+PMIN="$(conf_get "$CONF" pasv_min_port)"; PMAX="$(conf_get "$CONF" pasv_max_port)"
+if ! [[ $PMIN =~ ^[1-9][0-9]*$ && $PMAX =~ ^[1-9][0-9]*$ ]]; then PMIN=40000; PMAX=50000; fi
 case "$FIREWALL" in
   firewalld)
     ZONE="${ZONE:-$(firewall-cmd --get-default-zone)}"
@@ -762,15 +929,15 @@ case "$FIREWALL" in
       read -r _z || true
       [[ -n "${_z:-}" ]] && ZONE="$_z"
     fi
-    if ask firewall "Allow ftp + passive 40000-50000/tcp in zone '$ZONE' (runtime + permanent)?"; then
+    if ask firewall "Allow ftp + passive $PMIN-$PMAX/tcp in zone '$ZONE' (runtime + permanent)?"; then
       rc=0
       firewall-cmd --zone="$ZONE" --add-service=ftp                      || rc=1
-      firewall-cmd --zone="$ZONE" --add-port=40000-50000/tcp             || rc=1
+      firewall-cmd --zone="$ZONE" --add-port="$PMIN-$PMAX/tcp"             || rc=1
       firewall-cmd --zone="$ZONE" --add-service=ftp --permanent          || rc=1
-      firewall-cmd --zone="$ZONE" --add-port=40000-50000/tcp --permanent || rc=1
+      firewall-cmd --zone="$ZONE" --add-port="$PMIN-$PMAX/tcp" --permanent || rc=1
       if [[ $rc -eq 0 ]]; then ok "firewall updated"; else fail "some firewall rules failed"; fi
       if firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -q 'priority="32767" reject'; then
-        if ask reject_rule "Zone '$ZONE' has a catch-all reject rule; remove it?"; then
+        if ask reject_rule "Zone '$ZONE' has a catch-all reject rule; remove it (loosens the firewall)?" n; then
           firewall-cmd --zone="$ZONE" --remove-rich-rule='rule priority="32767" reject'             || true
           firewall-cmd --zone="$ZONE" --remove-rich-rule='rule priority="32767" reject' --permanent || true
         fi
@@ -778,10 +945,10 @@ case "$FIREWALL" in
     fi
     ;;
   ufw)
-    if ask firewall "Allow 21/tcp + passive 40000:50000/tcp in ufw?"; then
+    if ask firewall "Allow 21/tcp + passive $PMIN:$PMAX/tcp in ufw?"; then
       rc=0
       ufw allow 21/tcp          || rc=1
-      ufw allow 40000:50000/tcp || rc=1
+      ufw allow "$PMIN:$PMAX/tcp" || rc=1
       if [[ $rc -eq 0 ]]; then ok "firewall updated"; else fail "ufw reported errors"; fi
     fi
     ;;
