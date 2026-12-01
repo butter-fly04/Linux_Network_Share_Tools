@@ -7,7 +7,7 @@
 #   2. ARP / IPv4 neighbor table (hosts we've already talked to)
 #   3. Ping sweep of every /24 on each active interface (LAN + WiFi)
 #   4. NetBIOS name lookup (nmblookup) for SMB hosts
-#   5. Port probes for 21 (FTP), 139 and 445 (SMB)
+#   5. Port probes for FTP (21 and 2121 by default), 139 and 445 (SMB)
 #   6. Share enumeration:
 #        SMB: smbclient -L (anonymous — no credentials needed)
 #        FTP: anonymous listing, or authenticated listing with -u/-p
@@ -28,6 +28,7 @@
 #   ./discover-shares.sh --no-sweep      # skip ping sweep (faster)
 #   ./discover-shares.sh --no-gui        # terminal output only
 #   ./discover-shares.sh -u USER -p PASS # authenticated FTP listing
+#   ./discover-shares.sh --ftp-port 21 --ftp-port 2121
 #   ./discover-shares.sh --help
 #
 set -uo pipefail
@@ -45,6 +46,8 @@ usage(){
 # ---------- args ----------
 SWEEP=1; GUI=1
 FTP_USER=""; FTP_PASS=""
+declare -a FTP_PORTS=(21 2121)   # some NAS/phone FTP servers listen on 2121
+FTP_PORTS_SET=0                 # --ftp-port given => replace the defaults
 SCRIPT="${BASH_SOURCE[0]}"; ORIG_ARGS=("$@")   # kept for the Rescan button
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -52,6 +55,13 @@ while [[ $# -gt 0 ]]; do
     --no-gui)   GUI=0; shift;;
     -u|--user)  FTP_USER="${2:-}"; shift 2;;
     -p|--pass)  FTP_PASS="${2:-}"; shift 2;;
+    -P|--ftp-port)
+      p="${2:-}"
+      if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+        warn "Ignoring invalid FTP port: '$p'"; shift 2; continue
+      fi
+      (( FTP_PORTS_SET )) || { FTP_PORTS=(); FTP_PORTS_SET=1; }
+      FTP_PORTS+=("$p"); shift 2;;
     -h|--help)  usage; exit 0;;
     *) warn "Unknown option: $1"; shift;;
   esac
@@ -72,6 +82,16 @@ urlencode(){
   printf '%s' "$s"
 }
 
+# Build an FTP URL; leave the port out when it is the default 21.
+ftp_url(){
+  local ip="$1" port="$2" path="${3:-}"
+  if [[ "$port" == "21" ]]; then
+    printf 'ftp://%s/%s' "$ip" "$path"
+  else
+    printf 'ftp://%s:%s/%s' "$ip" "$port" "$path"
+  fi
+}
+
 # ---------- this machine (excluded from results) ----------
 declare -a LOCAL_IPS=()
 mapfile -t LOCAL_IPS < <(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
@@ -87,7 +107,7 @@ is_local_ip(){
 
 # ---------- discovered shares ----------
 declare -a SMB_FOUND=()   # entries: ip|share|comment   (share empty => browse root)
-declare -a FTP_FOUND=()   # entries: ip|path            (path empty  => root)
+declare -a FTP_FOUND=()   # entries: ip|port|path      (path empty  => root)
 declare -A DEV_LABEL=()   # ip -> device name (NetBIOS)
 
 # ---------- collect candidate hosts ----------
@@ -188,30 +208,30 @@ smb_report(){
 
 # ---------- FTP enumeration ----------
 ftp_report(){
-  local ip="$1" banner listing="" source="" name n=0
-  banner="$(timeout 5 bash -c "exec 3<>/dev/tcp/$ip/21; IFS= read -r l <&3; printf '%s' \"\$l\"; exec 3<&-" 2>/dev/null | tr -d '\r')"
+  local ip="$1" port="$2" banner listing="" source="" name n=0
+  banner="$(timeout 5 bash -c "exec 3<>/dev/tcp/$ip/$port; IFS= read -r l <&3; printf '%s' \"\$l\"; exec 3<&-" 2>/dev/null | tr -d '\r')"
   [[ -n "$banner" ]] && echo "    banner: $banner"
 
   if command -v curl >/dev/null; then
     if [[ -n "$FTP_USER" ]]; then
       listing="$(curl -s --list-only --user "$FTP_USER:$FTP_PASS" \
-                     --connect-timeout 4 --max-time 8 "ftp://$ip/" 2>/dev/null)"
+                     --connect-timeout 4 --max-time 8 "ftp://$ip:$port/" 2>/dev/null)"
       [[ -n "$listing" ]] && source="$FTP_USER"
     fi
     if [[ -z "$listing" ]]; then
       listing="$(curl -s --list-only --user anonymous:anonymous \
-                     --connect-timeout 4 --max-time 8 "ftp://$ip/" 2>/dev/null)"
+                     --connect-timeout 4 --max-time 8 "ftp://$ip:$port/" 2>/dev/null)"
       [[ -n "$listing" ]] && source="anonymous"
     fi
   fi
 
   # Root is always a valid, pasteable address.
-  FTP_FOUND+=("$ip|")
+  FTP_FOUND+=("$ip|$port|")
 
   if [[ -n "$listing" ]]; then
     while IFS= read -r name; do
       [[ -z "$name" || "$name" == "." || "$name" == ".." ]] && continue
-      FTP_FOUND+=("$ip|$name")
+      FTP_FOUND+=("$ip|$port|$name")
       n=$((n+1))
     done <<< "$listing"
     echo "    $source: allowed — $n top-level entries"
@@ -223,21 +243,26 @@ ftp_report(){
 # ---------- probe all candidates ----------
 found_smb=0; found_ftp=0
 for ip in "${HOSTS[@]}"; do
-  s21=0; s139=0; s445=0
-  check_port "$ip" 21  && s21=1
+  s139=0; s445=0
   check_port "$ip" 445 && s445=1
   check_port "$ip" 139 && s139=1
-  [[ $s21 -eq 0 && $s139 -eq 0 && $s445 -eq 0 ]] && continue
+
+  ftp_ports_here=()
+  for p in "${FTP_PORTS[@]}"; do
+    check_port "$ip" "$p" && ftp_ports_here+=("$p")
+  done
+
+  [[ ${#ftp_ports_here[@]} -eq 0 && $s139 -eq 0 && $s445 -eq 0 ]] && continue
 
   host_hdr "$ip"
   if [[ $s445 -eq 1 || $s139 -eq 1 ]]; then
     echo "  SMB (ports:$( [[ $s445 -eq 1 ]] && echo -n ' 445')$( [[ $s139 -eq 1 ]] && echo -n ' 139'))"
     smb_report "$ip"; found_smb=$((found_smb+1))
   fi
-  if [[ $s21 -eq 1 ]]; then
-    echo "  FTP (port 21)"
-    ftp_report "$ip"; found_ftp=$((found_ftp+1))
-  fi
+  for p in "${ftp_ports_here[@]}"; do
+    echo "  FTP (port $p)"
+    ftp_report "$ip" "$p"; found_ftp=$((found_ftp+1))
+  done
 done
 
 # ---------- device name lookup ----------
@@ -294,11 +319,12 @@ for ip in "${DEVICES[@]:-}"; do
   done
   for e in "${FTP_FOUND[@]:-}"; do
     [[ -n "$e" && "${e%%|*}" == "$ip" ]] || continue
-    IFS='|' read -r _ name <<< "$e"
+    IFS='|' read -r _ port name <<< "$e"
     if [[ -z "$name" ]]; then
-      add_row "$ip" "$dname" FTP "root" "" "ftp://$ip/"
+      pc=""; [[ "$port" != "21" ]] && pc="port $port"
+      add_row "$ip" "$dname" FTP "root" "$pc" "$(ftp_url "$ip" "$port")"
     else
-      add_row "$ip" "$dname" FTP "$name" "" "ftp://$ip/$(urlencode "$name")"
+      add_row "$ip" "$dname" FTP "$name" "" "$(ftp_url "$ip" "$port" "$(urlencode "$name")")"
     fi
   done
 done
