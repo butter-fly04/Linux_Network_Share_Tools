@@ -2,7 +2,9 @@
 #
 # setup-ftp.sh — vsftpd setup for Fedora and Ubuntu/Debian based distros
 #
-#   * Shares your HOME + each mounted drive, all under /srv/ftp (bind mounts)
+#   * Shares your HOME + each mounted drive, all under /srv/ftp. The folders are
+#     mounted inside the vsftpd service only (systemd BindPaths), so file managers
+#     such as Dolphin never see extra mounts of your drives
 #   * Users are chrooted to /srv/ftp, so the whole "/" is NOT exposed
 #   * Authentication uses your EXISTING system login password (via PAM)
 #   * Adds to your current vsftpd.conf (default), or rewrites it if you choose
@@ -339,7 +341,7 @@ class App(Gtk.Window):
         self.step(steps, "user", "Allow the user to log in",
                   "Updates the login lists for this user")
         self.step(steps, "mounts", "Create the shared folders",
-                  "Bind mounts under /srv/ftp, saved in /etc/fstab")
+                  "Visible to the FTP service only, under /srv/ftp. No extra mounts for other apps.")
         if facts.get("selinux") == "1":
             self.step(steps, "selinux_access", "Let FTP read and write shared files",
                       "Turns on ftpd_full_access (SELinux). Normal file permissions "
@@ -710,13 +712,6 @@ write_config(){
   if [[ $mode == add ]]; then ok "settings added to your config"; else ok "config rewritten"; fi
 }
 
-# fstab separates fields with spaces, so they are written as \040.
-fstab_escape(){
-  local s="$1"
-  s="${s//\\/\\134}"; s="${s// /\\040}"; s="${s//$'\t'/\\011}"
-  printf '%s' "$s"
-}
-
 fstab_install_block() {   # $1=begin $2=end $3=blockfile
   local b="$1" e="$2" f="$3" new
   check_markers /etc/fstab "$b" "$e"
@@ -843,8 +838,8 @@ if ask user "Allow '$FTP_USER' to log in?"; then
   ok "user allowed"
 fi
 
-# ---------- 3. share dirs + bind mounts ----------
-info "Create share directories under /srv/ftp (bind mounts)"
+# ---------- 3. share dirs (mounted inside the FTP service only) ----------
+info "Set up the shared folders under /srv/ftp"
 mkdir -p /srv/ftp
 declare -a FTARGETS FDIRS
 FTARGETS=("$USER_HOME"); FDIRS=("/srv/ftp/home")
@@ -854,37 +849,60 @@ for d in "${DRIVES[@]:-}"; do
   i=$((i+1)); FTARGETS+=("$d"); FDIRS+=("/srv/ftp/drive$i")
 done
 
-if ask mounts "Create bind mounts for home + $i drive(s)?"; then
+DROPIN_DIR=/etc/systemd/system/vsftpd.service.d
+DROPIN="$DROPIN_DIR/setup-ftp-shares.conf"
+
+# systemd reads quoted values; \, " and % are special inside them.
+unit_quote(){
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+
+if ask mounts "Set up the shared folders for the FTP service (home + $i drive(s))?"; then
+  command -v systemctl >/dev/null 2>&1 || die "systemd is required for this step."
+  for t in "${FTARGETS[@]}"; do
+    [[ "$t" != *:* ]] || die "Folders with a colon in the name cannot be shared: $t"
+  done
+
+  # Older versions mounted these in /etc/fstab, where every app (Dolphin, for one)
+  # sees them. Remove those mounts first. Nothing is changed if one is busy.
   check_markers /etc/fstab "# BEGIN vsftpd-shares" "# END vsftpd-shares"
-  # Unmount what an earlier run set up, so a folder never ends up on top of another.
   mapfile -t OLD_DIRS < <(awk '$0=="# BEGIN vsftpd-shares" {b=1; next}
       $0=="# END vsftpd-shares" {b=0} b && $2 ~ /^\/srv\/ftp\// {print $2}' /etc/fstab)
   for m in "${OLD_DIRS[@]:-}" "${FDIRS[@]}"; do
     [[ -n "$m" ]] || continue
     while mountpoint -q "$m"; do
-      umount "$m" || die "$m is in use. Close FTP connections, then run again. /etc/fstab was not changed."
+      umount "$m" || die "$m is in use. Close FTP connections, then run again. Nothing was changed."
     done
   done
-  block="$(mktemp)" || die "mktemp failed"
-  echo "# BEGIN vsftpd-shares" > "$block"
-  for idx in "${!FTARGETS[@]}"; do
-    t="${FTARGETS[$idx]}"; m="${FDIRS[$idx]}"
-    if [[ ! -d "$t" ]]; then fail "target '$t' missing — skipping"; continue; fi
-    mkdir -p "$m"
-    # nofail: the system still boots if a drive is unplugged
-    printf '%s %s none bind,nofail 0 0\n' "$(fstab_escape "$t")" "$m" >> "$block"
-  done
-  echo "# END vsftpd-shares" >> "$block"
-  fstab_install_block "# BEGIN vsftpd-shares" "# END vsftpd-shares" "$block"
-  rm -f "$block"
+  if [[ -n "${OLD_DIRS[*]:-}" ]]; then
+    empty="$(mktemp)" || die "mktemp failed"
+    fstab_install_block "# BEGIN vsftpd-shares" "# END vsftpd-shares" "$empty"
+    rm -f "$empty"
+    ok "old /etc/fstab entries removed (backup saved)"
+  fi
+
+  mkdir -p "$DROPIN_DIR"
+  {
+    echo "# Written by setup-ftp.sh. Mounts the shared folders inside vsftpd only."
+    echo "# A leading '-' means: skip it if the folder is missing (drive unplugged)."
+    echo "[Service]"
+    for idx in "${!FTARGETS[@]}"; do
+      t="${FTARGETS[$idx]}"; m="${FDIRS[$idx]}"
+      if [[ ! -d "$t" ]]; then fail "target '$t' missing — skipping"; continue; fi
+      mkdir -p "$m"
+      echo "BindPaths=$(unit_quote "-$t:$m")"
+    done
+  } > "$DROPIN.new" || die "could not write $DROPIN"
+  chmod 644 "$DROPIN.new"; mv -f "$DROPIN.new" "$DROPIN" || die "could not write $DROPIN"
   # Remove folders no longer used. rmdir only removes empty ones.
   for m in "${OLD_DIRS[@]:-}"; do
     [[ -n "$m" && " ${FDIRS[*]} " != *" $m "* ]] && rmdir "$m" 2>/dev/null
   done
-  command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null
-  if mount -a; then ok "bind mounts installed"
-  else fail "mount -a reported errors (check 'mount | grep /srv/ftp')"; fi
-  findmnt -rno TARGET,SOURCE | grep -E '^/srv/ftp/' || true
+  systemctl daemon-reload 2>/dev/null
+  ok "shared folders set up in $DROPIN"
+  echo "    They apply when vsftpd (re)starts. Restart it after plugging in a drive."
 fi
 
 # ---------- 4. SELinux ----------
@@ -898,7 +916,7 @@ if selinux_on; then
     warn "An earlier version of this script added an SELinux rule for /srv/ftp and may"
     warn "have relabelled your files. To undo it:"
     echo "      sudo semanage fcontext -d '/srv/ftp(/.*)?'"
-    echo "      sudo restorecon -RFv '$USER_HOME'     # then the same for each shared drive"
+    echo "      sudo restorecon -Rv '$USER_HOME'      # not needed for drives under /mnt or /media"
   fi
   need_fuse=0
   for d in "${DRIVES[@]:-}"; do
@@ -964,6 +982,8 @@ if ask service "Enable vsftpd at boot and (re)start it now?"; then
   systemctl restart vsftpd || die "failed to start vsftpd"
   systemctl --no-pager --lines=0 status vsftpd || true
   ok "vsftpd running"
+elif [[ -f "$DROPIN" ]]; then
+  warn "Restart vsftpd to apply the shared folders: sudo systemctl restart vsftpd"
 fi
 
 # ---------- summary ----------
